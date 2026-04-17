@@ -1,0 +1,418 @@
+---
+title: "Network Analysis Deep Dive"
+subtitle: "Centrality Measures & Shortest Path Routing on the Swiss Cycling Network"
+author: "Spatiotemporal Data Science"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    code-tools: true
+    fig-width: 10
+    fig-height: 6
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  message = FALSE,
+  warning = FALSE,
+  cache    = TRUE
+)
+```
+
+## Setup
+
+```{r libraries, cache=FALSE}
+library(sf)
+library(sfnetworks)
+library(tidygraph)
+library(dplyr)
+library(ggplot2)
+library(scales)
+library(patchwork)
+```
+
+## Data
+
+### Veloland cycling network (ASTRA/FEDRO)
+
+The Swiss national cycling network (*Veloland*) is published as open geodata by the
+Federal Roads Office FEDRO (ASTRA). The dataset is loaded directly from the local
+`data/` folder.
+
+```{r load-veloland, cache=FALSE}
+veloland <- st_read("data/veloland.gpkg", quiet = TRUE)
+
+cat("CRS:         ", st_crs(veloland)$epsg, "\n")
+cat("Features:    ", nrow(veloland), "\n")
+cat("Geometry:    ", unique(as.character(st_geometry_type(veloland))), "\n")
+cat("Columns:     ", paste(names(veloland), collapse = ", "), "\n")
+cat("Length range:", round(min(veloland$length)), "–",
+    round(max(veloland$length)), "m\n")
+```
+
+The dataset already contains simple `LINESTRING` geometries and a pre-computed
+`length` column (in metres), which we will use directly as edge weights.
+
+### Locations (for routing)
+
+```{r load-locations, cache=FALSE}
+locations <- st_read("data/locations.gpkg", quiet = TRUE)
+
+cat("CRS:      ", st_crs(locations)$epsg, "\n")
+cat("Features: ", nrow(locations), "\n")
+print(locations |> st_drop_geometry())
+```
+
+---
+
+## Part 1 – Centrality Analysis
+
+### Step 1 · Build undirected network
+
+We convert the `sf` line dataset into an undirected `sfnetwork` object.
+`sfnetworks` automatically constructs nodes from the endpoints of each edge.
+
+```{r build-network}
+net <- as_sfnetwork(veloland, directed = FALSE)
+net
+```
+
+### Step 2 · Edge weights
+
+The `length` column is already present in the dataset and represents the
+geographic length of each segment in metres. We confirm it is correctly attached
+to the edges:
+
+```{r edge-weights}
+net |>
+  activate("edges") |>
+  st_as_sf() |>
+  pull(length) |>
+  summary()
+```
+
+### Step 3 · Compute centrality measures on nodes
+
+> **Note on runtime:** Betweenness centrality scales as $\mathcal{O}(n^2)$ and
+> may take several minutes on the full network. The chunk is cached so it only
+> runs once.
+
+```{r centrality, cache=TRUE}
+net <- net |>
+  activate("nodes") |>
+  mutate(
+    degree      = centrality_degree(),
+    betweenness = centrality_betweenness(
+                    weights  = .E()$length,
+                    directed = FALSE),
+    closeness   = centrality_closeness(
+                    weights  = .E()$length)
+  )
+
+# Preview node attributes
+net |>
+  activate("nodes") |>
+  st_as_sf() |>
+  select(degree, betweenness, closeness) |>
+  summary()
+```
+
+### Step 4 · Extract nodes and edges as `sf` objects
+
+```{r extract-sf}
+veloland_nodes <- net |> activate("nodes") |> st_as_sf()
+veloland_edges <- net |> activate("edges") |> st_as_sf()
+
+cat("Nodes:", nrow(veloland_nodes), "\n")
+cat("Edges:", nrow(veloland_edges), "\n")
+```
+
+### Step 5 · Transfer centrality values to edges
+
+The centrality values are attached to the *nodes* (points). We transfer them to
+the *edges* (lines) by spatially aggregating — taking the mean of all node
+values that coincide with each edge endpoint:
+
+```{r edges-centrality}
+edges_with_centrality <- aggregate(veloland_nodes, veloland_edges, FUN = "mean")
+```
+
+### Step 6 · Visualise centrality
+
+A square-root colour transformation reduces the strong right-skew typical of
+betweenness and closeness values, making differences across the network more
+visible.
+
+```{r plot-centrality, fig.height=15, cache=FALSE}
+panel <- function(data, col, title) {
+  vals <- st_drop_geometry(data)[[col]]
+  # Use scientific notation for very small values (e.g. closeness ~1e-9)
+  use_sci <- max(abs(vals), na.rm = TRUE) < 0.001
+  lbl_fn  <- if (use_sci) label_scientific(digits = 2) else
+               label_number(scale_cut = cut_short_scale())
+
+  ggplot(data) +
+    geom_sf(aes(color = !!sym(col)), linewidth = 0.5) +
+    scale_color_viridis_c(
+      name      = title,
+      trans     = "sqrt",
+      labels    = lbl_fn,
+      option    = "magma",
+      direction = -1
+    ) +
+    labs(title = title) +
+    theme_void(base_size = 11) +
+    theme(
+      legend.position  = "bottom",
+      legend.key.width = unit(2, "cm"),
+      plot.title       = element_text(face = "bold", hjust = 0.5, size = 13)
+    )
+}
+
+p_degree      <- panel(edges_with_centrality, "degree",      "Degree Centrality")
+p_betweenness <- panel(edges_with_centrality, "betweenness", "Betweenness Centrality")
+p_closeness   <- panel(edges_with_centrality, "closeness",   "Closeness Centrality")
+
+p_degree / p_betweenness / p_closeness
+```
+
+### Discussion
+
+**Degree centrality** counts how many edges meet at each node — it is a purely
+local measure of connectivity. High-degree nodes are *junctions* where many
+cycling routes converge. In Switzerland these cluster around major cities
+(Zürich, Bern, Basel) and key alpine pass regions where multiple national and
+regional routes intersect.
+
+**Betweenness centrality** measures how often a node lies on the shortest path
+between any two other nodes in the network. High-betweenness nodes are structural
+*bottlenecks*. The corridors linking the Swiss Plateau to the south — via the
+Gotthard, Simplon, and San Bernardino axes — score particularly high here.
+Removing them would strongly disconnect the network, which matches the intuition
+that alpine passes are critical single points of passage.
+
+**Closeness centrality** captures how efficiently a node can reach all others via
+shortest paths. Nodes on the flat Swiss Plateau benefit from the dense,
+well-connected network there, giving them shorter average travel distances and
+therefore higher closeness scores. Remote alpine valley nodes score low because
+they are far from the rest of the network. Note that the absolute closeness
+values are very small (on the order of $10^{-9}$): this is expected because the
+formula divides by the sum of all pairwise shortest-path distances, which are
+measured in metres and therefore very large. The values should be interpreted
+relatively — a higher value always means a more central node — not in absolute
+terms.
+
+**Comparison:** Betweenness and closeness measure fundamentally different aspects
+of network importance and therefore produce visually distinct maps. Betweenness
+highlights *structural bridges* — a small number of corridors (here the
+north–south alpine crossings) that, if removed, would fragment the network.
+Closeness highlights nodes that are *geographically central* to the entire
+network: they can reach all others efficiently, which produces a smooth
+gradient from the well-connected Plateau towards the peripheral alpine valleys.
+Degree centrality is the simplest and most local of the three measures, capturing
+only immediate connectivity without any path-based reasoning. This matches the
+findings described in Wang et al. (2011) for the Baton Rouge street network,
+where the three measures identify different aspects of urban street importance.
+
+---
+
+## Part 2 – Routing
+
+### Prepare origin and destination
+
+We use the first location (Chiasso) as the **origin** and all remaining seven
+cities as **destinations**, consistent with the task instructions.
+
+```{r prep-od}
+origin      <- locations[1, ]
+destination <- locations[-1, ]
+
+cat("Origin:      ", origin$Ortschaft, "\n")
+cat("Destinations:", paste(destination$Ortschaft, collapse = ", "), "\n")
+```
+
+### Snap locations to nearest network nodes
+
+`st_network_paths` requires integer node indices. We find the nearest network
+node for each location individually:
+
+```{r snap-to-network}
+origin_idx <- st_nearest_feature(origin, veloland_nodes)
+
+dest_idx <- vapply(
+  seq_len(nrow(destination)),
+  function(i) st_nearest_feature(destination[i, ], veloland_nodes),
+  integer(1)
+)
+
+cat("Origin:", origin$Ortschaft, "-> node", origin_idx, "\n")
+for (i in seq_along(dest_idx)) {
+  cat(" ", destination$Ortschaft[i], "-> node", dest_idx[i], "\n")
+}
+```
+
+### Compute shortest paths
+
+We call `st_network_paths()` **individually per destination** so that a missing
+path for one city never silently drops results for the others. The function
+implements Dijkstra's algorithm using `length` as the edge weight.
+
+```{r routing, cache=TRUE}
+path_lines <- lapply(seq_len(nrow(destination)), function(i) {
+  paths_i  <- st_network_paths(
+    net,
+    from    = origin_idx,
+    to      = dest_idx[i],
+    weights = "length"
+  )
+  edge_ids <- paths_i$edge_paths[[1]]
+
+  if (length(edge_ids) == 0) {
+    message("No path found to ", destination$Ortschaft[i])
+    return(NULL)
+  }
+
+  veloland_edges[edge_ids, ] |>
+    mutate(
+      origin      = origin$Ortschaft,
+      destination = destination$Ortschaft[i]
+    ) |>
+    rename(geometry = geom) |>
+    select(origin, destination, geometry)
+})
+
+path_lines <- bind_rows(path_lines)
+
+cat("Destinations reached:", paste(unique(path_lines$destination), collapse = ", "), "\n")
+cat("Total path segments: ", nrow(path_lines), "\n")
+```
+
+### Visualise routes
+
+```{r plot-routing, fig.height=8, cache=FALSE}
+bbox <- st_bbox(veloland_edges)
+
+ggplot() +
+  geom_sf(data = veloland_edges, color = "grey85", linewidth = 0.2) +
+  geom_sf(
+    data      = path_lines,
+    aes(color = destination),
+    linewidth = 1.1
+  ) +
+  geom_sf(
+    data   = destination,
+    shape  = 21, fill = "white", color = "grey30",
+    size   = 3,  stroke = 0.8
+  ) +
+  geom_sf(
+    data   = origin,
+    shape  = 21, fill = "#e63946", color = "grey10",
+    size   = 4.5, stroke = 1
+  ) +
+  geom_sf_label(
+    data       = locations,
+    aes(label  = Ortschaft),
+    size       = 3,
+    nudge_y    = 8000,
+    label.size = 0.2
+  ) +
+  coord_sf(
+    xlim = c(bbox["xmin"], bbox["xmax"]),
+    ylim = c(bbox["ymin"], bbox["ymax"])
+  ) +
+  scale_color_brewer(palette = "Dark2", name = "Destination") +
+  labs(
+    title    = "Shortest Paths on the Swiss Veloland Cycling Network",
+    subtitle = paste("Origin:", origin$Ortschaft),
+    caption  = "Data: ASTRA/FEDRO (veloland.gpkg) | Routing: Dijkstra, weight = length"
+  ) +
+  theme_void(base_size = 11) +
+  theme(
+    legend.position = "right",
+    plot.title      = element_text(face = "bold", hjust = 0.5, size = 14),
+    plot.subtitle   = element_text(hjust = 0.5, color = "grey40"),
+    plot.caption    = element_text(hjust = 0.5, color = "grey60", size = 8)
+  )
+```
+
+### Route summary table
+
+```{r route-table}
+route_summary <- path_lines |>
+  group_by(destination) |>
+  summarise(
+    total_length_km = round(
+      sum(as.numeric(st_length(geometry))) / 1000, 1),
+    .groups = "drop"
+  ) |>
+  st_drop_geometry() |>
+  arrange(total_length_km)
+
+knitr::kable(
+  route_summary,
+  col.names = c("Destination", "Shortest path (km)"),
+  caption   = paste("Shortest cycling distances from", origin$Ortschaft)
+)
+```
+
+---
+
+## Reflection
+
+This week felt quite different from the previous assignments — instead of working
+with rasters or running spatial queries in DuckDB, everything suddenly revolves
+around graphs. It took me a while to get my head around the idea that a road
+network is really just nodes and edges, and that you can calculate something like
+"importance" purely from topology without ever looking at a map.
+
+The centrality part was conceptually straightforward once I understood the three
+measures from the lecture. Degree centrality is easy to grasp — it's just how
+many connections a node has. Closeness and betweenness are more interesting. What
+surprised me was how different the betweenness map looks compared to closeness:
+betweenness lights up a few critical corridors (mainly the north–south alpine
+crossings), while closeness gives a smoother gradient that reflects how central a
+location is geographically. That matches exactly what Wang et al. (2011) describe
+for the Baton Rouge street network, where the three measures identify different
+aspects of street importance.
+
+The biggest practical challenge was the runtime of betweenness centrality. I
+hadn't really thought about algorithmic complexity before in a hands-on way, but
+waiting for `centrality_betweenness()` to finish makes the $\mathcal{O}(n^2)$
+notation from the Network Analysis II slides very concrete. The `cache = TRUE`
+option in Quarto saved me a lot of frustration here — I only had to wait once.
+
+The routing part was interesting because of the eight cities in `locations.gpkg`.
+Starting from Chiasso in the south, it was surprising that Genf (446.8 km) ends
+up farther than Basel (359.1 km) even though both are in western Switzerland —
+the network simply doesn't offer a direct southern corridor towards Genf. This
+highlighted how much network topology constrains actual cycling routes: network
+distance and Euclidean distance really are very different things.
+
+One thing I am still unsure about is how sensitive the centrality results are to
+the choice of network. The Veloland dataset only contains national and regional
+cycling routes — a denser local network would likely shift the high-betweenness
+corridors considerably.
+
+---
+
+## References
+
+Wang, F., Antipova, A., & Porta, S. (2011). Street centrality and land use
+intensity in Baton Rouge, Louisiana. *Journal of Transport Geography*, **19**(2),
+285–293. https://doi.org/10.1016/j.jtrangeo.2010.01.004
+
+---
+
+## AI Declaration
+
+This assignment was completed with the assistance of Claude (Anthropic, claude.ai). All code was reviewed and tested by me before submission.
+
+---
+
+## Session info
+
+```{r session}
+sessionInfo()
+```

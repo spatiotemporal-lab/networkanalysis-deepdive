@@ -1,0 +1,14 @@
+# Data directory (large files – never push to GitHub)
+data/
+
+# Quarto build artefacts (docs/ is published via gh-pages branch)
+/.quarto/
+*_files/
+
+# R
+.Rhistory
+.RData
+.Rproj.user/
+*.Rproj
+
+**/*.quarto_ipynb

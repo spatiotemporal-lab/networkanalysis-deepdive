@@ -1,0 +1,22 @@
+project:
+  type: website
+  output-dir: docs
+ 
+website:
+  title: "Network Analysis Deep Dive"
+  navbar:
+    left:
+      - href: index.qmd
+        text: Home
+ 
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    code-tools: true
+    embed-resources: false
+    fig-width: 10
+    fig-height: 6
+ 
